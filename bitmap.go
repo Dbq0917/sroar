@@ -45,14 +45,20 @@ type Bitmap struct {
 }
 
 // FromBuffer returns a pointer to bitmap corresponding to the given buffer. This bitmap shouldn't
-// be modified because it might corrupt the given buffer.
+// be modified because it might corrupt the given buffer. It returns nil if the buffer is not a
+// structurally valid serialized bitmap.
 func FromBuffer(data []byte) *Bitmap {
-	assert(len(data)%2 == 0)
+	if len(data)%2 != 0 {
+		return nil
+	}
 	if len(data) < 8 {
 		return NewBitmap()
 	}
+	x, ok := validateSerializedBitmap(data)
+	if !ok {
+		return nil
+	}
 	du := toUint16Slice(data)
-	x := toUint64Slice(du[:4])[indexNodeSize]
 	return &Bitmap{
 		data: du,
 		_ptr: data, // Keep a hold of data, otherwise GC would do its thing.
@@ -61,21 +67,59 @@ func FromBuffer(data []byte) *Bitmap {
 }
 
 // FromBufferWithCopy creates a copy of the given buffer and returns a bitmap based on the copied
-// buffer. This bitmap is safe for both read and write operations.
+// buffer. This bitmap is safe for both read and write operations. It returns nil if the buffer is
+// not a structurally valid serialized bitmap.
 func FromBufferWithCopy(src []byte) *Bitmap {
-	assert(len(src)%2 == 0)
+	if len(src)%2 != 0 {
+		return nil
+	}
 	if len(src) < 8 {
 		return NewBitmap()
+	}
+	x, ok := validateSerializedBitmap(src)
+	if !ok {
+		return nil
 	}
 	src16 := toUint16Slice(src)
 	dst16 := make([]uint16, len(src16))
 	copy(dst16, src16)
-	x := toUint64Slice(dst16[:4])[indexNodeSize]
 
 	return &Bitmap{
 		data: dst16,
 		keys: toUint64Slice(dst16[:x]),
 	}
+}
+
+// validateSerializedBitmap checks the parts of the buffer that FromBuffer is about to expose
+// without copying it. It returns the size of the key node in uint16s.
+func validateSerializedBitmap(data []byte) (uint64, bool) {
+	du := toUint16Slice(data)
+	x := toUint64Slice(du[:4])[indexNodeSize]
+	if x < uint64(indexNumKeys+1)*4 || x > uint64(len(du)) {
+		return 0, false
+	}
+
+	keys := toUint64Slice(du[:x])
+	numKeys := keys[indexNumKeys]
+	maxKeys := uint64(len(keys)-indexNodeStart) / 2
+	if numKeys > maxKeys {
+		return 0, false
+	}
+
+	// Containers can only start after the key entries in use. The node size is
+	// a capacity, so older buffers may leave unused key slots after these.
+	keyEnd := uint64(indexNodeStart+2*int(numKeys)) * 4
+	for i := 0; i < int(numKeys); i++ {
+		offset := keys[valOffset(i)]
+		if offset < keyEnd || offset > uint64(len(du)-int(startIdx)) {
+			return 0, false
+		}
+		size := uint64(du[offset])
+		if size < uint64(startIdx) || size > uint64(len(du))-offset {
+			return 0, false
+		}
+	}
+	return x, true
 }
 
 func (ra *Bitmap) ToBuffer() []byte {
